@@ -34,18 +34,96 @@ export const Config = z.object({
 })
 
 /**
- * Snapshot the aggregate CPU time counters.
- * @returns idle and total jiffies across every core.
+ * Count CPUs from a Linux cpu-list string such as "0-1" or "0,2-3".
+ * @param text - Contents of an online-cpu or cpuset file.
+ * @returns Number of listed CPUs, or 0 when unparsable.
+ */
+function parseCpuList(text) {
+  const value = String(text).trim()
+  if (value.length === 0) return 0
+  let count = 0
+  for (const part of value.split(',')) {
+    const [startText, endText] = part.split('-')
+    const start = Number(startText)
+    if (!Number.isInteger(start)) continue
+    const end = endText === undefined ? start : Number(endText)
+    if (!Number.isInteger(end) || end < start) continue
+    count += end - start + 1
+  }
+  return count
+}
+
+/** Files that describe the machine/container CPU capacity on Linux. */
+const CGROUP_CPU_STAT = '/sys/fs/cgroup/cpu.stat'
+const CGROUP_CPU_MAX = '/sys/fs/cgroup/cpu.max'
+const CGROUP_CPUSET = '/sys/fs/cgroup/cpuset.cpus.effective'
+const ONLINE_CPUS = '/sys/devices/system/cpu/online'
+
+/**
+ * How many CPUs this process may use. A cgroup quota narrows the online count.
+ * @returns Positive CPU capacity used to turn cpu-time deltas into percentages.
+ */
+function cpuCapacity() {
+  let capacity = 0
+  for (const path of [ONLINE_CPUS, CGROUP_CPUSET]) {
+    try {
+      capacity = parseCpuList(readFileSync(path, 'utf8'))
+    } catch {
+      // Try the next source; some containers hide these files.
+    }
+    if (capacity > 0) break
+  }
+  if (capacity <= 0) {
+    capacity = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 0
+  }
+  if (capacity <= 0) capacity = 1
+  try {
+    const [quota, period] = readFileSync(CGROUP_CPU_MAX, 'utf8').trim().split(/\s+/)
+    if (quota !== 'max' && Number(quota) > 0 && Number(period) > 0) {
+      capacity = Math.min(capacity, Number(quota) / Number(period))
+    }
+  } catch {
+    // No quota, or a cgroup v1 host: the CPU count above still applies.
+  }
+  return capacity
+}
+
+/**
+ * Cumulative CPU time in microseconds from the cgroup v2 usage counter.
+ * @returns User + system CPU time, or null when unavailable.
+ */
+function readCgroupUsage() {
+  try {
+    const text = readFileSync(CGROUP_CPU_STAT, 'utf8')
+    const match = /^usage_usec\s+(\d+)/m.exec(text)
+    return match === null ? null : Number(match[1])
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Snapshot the aggregate CPU counters. Node's os.cpus() reads /proc/stat,
+ * which some sandboxed containers hide; fall back to cgroup usage there.
+ * @returns One sample, or null when neither source is readable.
  */
 function sampleCpu() {
-  let idle = 0
-  let total = 0
-  for (const cpu of os.cpus()) {
-    const times = cpu.times
-    idle += times.idle
-    total += times.user + times.nice + times.sys + times.irq + times.idle
+  const cpus = os.cpus()
+  if (cpus.length > 0) {
+    let idle = 0
+    let total = 0
+    for (const cpu of cpus) {
+      const times = cpu.times
+      idle += times.idle
+      total += times.user + times.nice + times.sys + times.irq + times.idle
+    }
+    return { source: 'os', idle, total, at: Date.now() }
   }
-  return { idle, total, at: Date.now() }
+  const usage = readCgroupUsage()
+  if (usage !== null) {
+    return { source: 'cgroup', usage, capacity: cpuCapacity(), at: Date.now() }
+  }
+  return null
 }
 
 let previous = sampleCpu()
@@ -62,13 +140,24 @@ const MIN_GAP_MS = 400
  */
 function cpuPercent() {
   const current = sampleCpu()
-  const totalDelta = current.total - previous.total
-  const idleDelta = current.idle - previous.idle
-  const at = current.at
-  if (totalDelta > 0) {
-    previousPercent = Math.max(0, Math.min(100, (1 - idleDelta / totalDelta) * 100))
+  if (current === null) return previousPercent
+  if (previous !== null && previous.source === current.source) {
+    if (current.source === 'os') {
+      const totalDelta = current.total - previous.total
+      const idleDelta = current.idle - previous.idle
+      if (totalDelta > 0) {
+        previousPercent = Math.max(0, Math.min(100, (1 - idleDelta / totalDelta) * 100))
+      }
+    } else {
+      const elapsed = current.at - previous.at
+      const usageDelta = current.usage - previous.usage
+      if (elapsed > 0 && usageDelta >= 0) {
+        const busySeconds = usageDelta / 1_000_000
+        previousPercent = Math.max(0, Math.min(100, (busySeconds / (elapsed / 1000) / current.capacity) * 100))
+      }
+    }
   }
-  previous = { idle: current.idle, total: current.total, at }
+  previous = current
   return Math.round(previousPercent * 10) / 10
 }
 
@@ -146,8 +235,8 @@ function readSettings(config) {
  */
 async function sample(config) {
   const settings = readSettings(config)
-  const gap = Date.now() - previous.at
-  if (gap > MAX_GAP_MS || gap < MIN_GAP_MS) {
+  const gap = previous === null ? Number.POSITIVE_INFINITY : Date.now() - previous.at
+  if (previous === null || gap > MAX_GAP_MS || gap < MIN_GAP_MS) {
     previous = sampleCpu()
     await new Promise((resolve) => setTimeout(resolve, 150))
   }
@@ -160,7 +249,7 @@ async function sample(config) {
     mem: memory.total > 0 ? Math.round((used / memory.total) * 1000) / 10 : 0,
     total: memory.total,
     used,
-    cores: os.cpus().length,
+    cores: os.cpus().length || cpuCapacity(),
     load1: os.loadavg()[0],
     uptime: os.uptime(),
     disk: readSpace(diskPath),
