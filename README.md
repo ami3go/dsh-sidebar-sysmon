@@ -40,7 +40,7 @@ write is live (no restart) and persists in the profile configuration.
 
 | Half | File | Role |
 | --- | --- | --- |
-| Host | `index.js` | Registers the authenticated read-only route `GET /api/sysmon.load` on the shared Connection channel. CPU comes from `os.cpus()` time deltas; memory prefers `/proc/meminfo` `MemAvailable` and falls back to `os.totalmem()`/`os.freemem()` elsewhere; disk and `/tmp` capacity come from `fs.statfsSync()` (`/` and `/tmp`, falling back to `os.tmpdir()`). |
+| Host | `index.js` | Registers the authenticated read-only route `GET /api/sysmon.load` on the shared Connection channel. CPU comes from `os.cpus()` time deltas, or from the root cgroup v2 `cpu.stat` usage counter when `os.cpus()` is empty (for example when `/proc/stat` is hidden); memory prefers `/proc/meminfo` `MemAvailable` and falls back to `os.totalmem()`/`os.freemem()` elsewhere; disk and `/tmp` capacity come from `fs.statfsSync()` (`/` and `/tmp`, falling back to `os.tmpdir()`). |
 | Client | `client.js` | Registers the meter into `sidebar.footer.action` and the page into `settings.plugins.tab`, and polls the route. Writes go through the Settings domain's `configForms` service, so revisions and persistence are handled by the Host. Styles use only `--dsw-*` theme tokens; copy is localized through the `sysmon` namespace (en, zh). |
 
 The route sits behind Connection's browser cookie, so the figures are never
